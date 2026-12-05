@@ -53,7 +53,6 @@ type taskLLMRuntime struct {
 	taskID       string
 	agentKey     string
 	pinProfileID *int64
-	taskDefault  bool
 }
 
 type taskLLMError struct {
@@ -136,15 +135,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
-	if r.agentKey == "planner" && pt.PlannerLLMProfileID != 0 {
-		prov, cfg, ok := r.s.providerForProfile(pt.PlannerLLMProfileID)
-		if !ok {
-			return sel, fmt.Errorf("Planner LLM profile #%d is missing or invalid", pt.PlannerLLMProfileID)
-		}
-		sel.provider, sel.retry = prov, cfg.Retry
-		return sel, nil // explicit Planner never advances the task failover chain
-	}
-	if prov, cfg, ok := r.bindingProvider(); ok {
+	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
 	}
@@ -186,11 +177,7 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
-	if r.agentKey == "planner" && pt.PlannerLLMProfileID != 0 {
-		_, cfg, ok := r.s.providerForProfile(pt.PlannerLLMProfileID)
-		return cfg, ok
-	}
-	if _, cfg, ok := r.bindingProvider(); ok {
+	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		return cfg, true
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
@@ -484,19 +471,13 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if r.agentKey == "planner" {
-		if t, ok := r.s.m.Task(r.taskID); ok && t.lifecycleSnapshot().PlannerLLMProfileID != 0 {
-			cfg, _ := r.activeCfg()
-			return cfg.CompactionWindow()
-		}
-	}
 	if r.pinProfileID != nil {
 		if _, cfg, ok := r.s.providerForProfile(*r.pinProfileID); ok {
 			return cfg.CompactionWindow()
 		}
 		return (agent.Config{}).CompactionWindow()
 	}
-	if _, cfg, ok := r.bindingProvider(); ok {
+	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		return cfg.CompactionWindow()
 	}
 	taskNum, err := parseTaskID(r.taskID)
@@ -649,13 +630,12 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 }
 
 func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, error) {
-	if slot.ProfileID <= 0 && !slot.TaskDefault {
-		return nil, errors.New("worker slot has no model assignment")
+	if slot.ProfileID <= 0 {
+		return nil, errors.New("worker slot is not pinned")
 	}
-	if slot.ProfileID > 0 {
-		if _, _, ok := s.providerForProfile(slot.ProfileID); !ok {
-			return nil, fmt.Errorf("LLM profile #%d is missing or invalid", slot.ProfileID)
-		}
+	_, cfg, ok := s.providerForProfile(slot.ProfileID)
+	if !ok {
+		return nil, fmt.Errorf("LLM profile #%d is missing or invalid", slot.ProfileID)
 	}
 	s.taskAgentMu.Lock()
 	bundle := s.taskAgents[t.ID]
@@ -675,12 +655,9 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 		return worker, nil
 	}
 	id := slot.ProfileID
-	runtime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker", taskDefault: slot.TaskDefault}
-	if id > 0 {
-		runtime.pinProfileID = &id
-	}
+	runtime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker", pinProfileID: &id}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	worker := agent.NewWorker(runtime, "task-router", s.m.dir, tx, runtime.CompactionWindow(), s.agentMaxTurns("worker"))
+	worker := agent.NewWorker(runtime, cfg.Model, s.m.dir, tx, runtime.CompactionWindow(), s.agentMaxTurns("worker"))
 	worker.SetFindingRecorder(s.evidenceStore())
 	worker.SetCompactionWindowResolver(runtime.CompactionWindow)
 	worker.SetNonStreaming(runtime.nonStreaming)
@@ -786,11 +763,4 @@ func (s *Server) emitManualTaskLLMSwitch(t *Task, previousID, nextID *int64) db.
 		Mode: "manual", Reason: "用户手动切换任务 LLM", Previous: previous, Next: next,
 	}})
 	return s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "llm_switch", Summary: summary, Detail: summary, Metadata: metadata})
-}
-
-func (r *taskLLMRuntime) bindingProvider() (llm.Provider, agent.Config, bool) {
-	if r.taskDefault {
-		return nil, agent.Config{}, false
-	}
-	return r.s.agentBindingProvider(r.agentKey)
 }
