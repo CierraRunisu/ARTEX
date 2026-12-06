@@ -349,6 +349,7 @@ func (s *Server) Close() {
 		}
 	}
 }
+
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
@@ -1232,6 +1233,7 @@ func (s *Server) Handler() http.Handler {
 	top.Handle("/", s.requireBasicAuth(root))
 	return s.blockSandboxAdminAccess(top)
 }
+
 // --- handlers ---
 
 // health requires the optional Basic Auth gate but no admin JWT, and exposes no application fingerprints.
@@ -1804,6 +1806,8 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
+	WorkerLLMProfileIDs  []int64          `json:"worker_llm_profile_ids,omitempty"`
+	PlannerLLMProfileID  int64            `json:"planner_llm_profile_id,omitempty"`
 	Schedule             *scheduleRequest `json:"schedule,omitempty"`
 	Name                 string           `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
 	CategoryID           *int64           `json:"category_id,omitempty"`
@@ -1825,7 +1829,7 @@ type createTaskReq struct {
 	WorkerCount          int              `json:"worker_count,omitempty"`     // 本任务 Worker 数;0/省略=用全局默认;上限50
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
-	ProxyRoute *ProxyRouteInput `json:"proxy_route,omitempty"` // 任务容器出口代理配置(inherit/direct/pool/proxy)
+	ProxyRoute     *ProxyRouteInput       `json:"proxy_route,omitempty"` // 任务容器出口代理配置(inherit/direct/pool/proxy)
 }
 
 // taskCreateError is a rejected task creation: an HTTP-style status plus a
@@ -1949,6 +1953,14 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 	if err != nil {
 		return nil, &taskCreateError{Status: 400, Msg: err.Error()}
 	}
+	if err := s.m.pg.ValidatePlannerLLMProfileID(req.PlannerLLMProfileID); err != nil {
+		return nil, &taskCreateError{Status: 400, Msg: err.Error()}
+	}
+	if len(req.WorkerLLMProfileIDs) > 0 {
+		if err := s.m.pg.ValidateWorkerLLMProfileIDs(req.WorkerLLMProfileIDs); err != nil {
+			return nil, &taskCreateError{Status: 400, Msg: err.Error()}
+		}
+	}
 	if req.WorkerCount < 0 {
 		return nil, &taskCreateError{Status: 400, Msg: "Worker 运行数量不能为负数"}
 	}
@@ -1961,11 +1973,13 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		NoResultSeconds: req.NoResultSeconds, NoResultMinFindings: req.NoResultMinFindings, NoResultMinSeverity: req.NoResultMinSeverity,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled:   req.CoverageEnabled,
-		ShareGlobalAssets: req.ShareGlobalAssets,
-		Remark:            remark,
-		WorkerCount:       req.WorkerCount,
-		InterceptRules:    interceptRules,
+		CoverageEnabled:     req.CoverageEnabled,
+		ShareGlobalAssets:   req.ShareGlobalAssets,
+		Remark:              remark,
+		WorkerCount:         req.WorkerCount,
+		WorkerLLMProfileIDs: req.WorkerLLMProfileIDs,
+		PlannerLLMProfileID: req.PlannerLLMProfileID,
+		InterceptRules:      interceptRules,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -3851,14 +3865,14 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		count = matched
 	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
+		"enabled":             s.m.TrafficEnabled(), // reflect the capture toggle
 		"store_error_traffic": s.storeErrorTrafficEnabled(),
-		"proxy":     s.m.ProxyAddr(),
-		"count":     count,   // total recorded (unfiltered)
-		"total":     matched, // rows matching the current filter (for pagination)
-		"page":      page,
-		"size":      size,
-		"exchanges": trafficDTOs(ex),
+		"proxy":               s.m.ProxyAddr(),
+		"count":               count,   // total recorded (unfiltered)
+		"total":               matched, // rows matching the current filter (for pagination)
+		"page":                page,
+		"size":                size,
+		"exchanges":           trafficDTOs(ex),
 	})
 }
 
